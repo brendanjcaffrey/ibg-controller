@@ -1978,7 +1978,7 @@ def _passkey_prompt_present(window_dump):
     return "use your passkey device" in " ".join((window_dump or "").casefold().split())
 
 
-def _handle_passkey_prompt(title):
+def _handle_passkey_prompt(title, *, window_dump=None):
     """Return None if absent, or whether an Authenticate click was accepted.
 
     Gateway 10.50's J is a JButton subclass. Use the original agent's
@@ -1986,7 +1986,7 @@ def _handle_passkey_prompt(title):
     accessible names, whereas WINDOW strips HTML and collapses whitespace.
     A successful request only starts the ceremony; it is not login success.
     """
-    dump = agent_window(title)
+    dump = agent_window(title) if window_dump is None else window_dump
     if not _passkey_prompt_present(dump):
         return None
     log.info("Passkey prompt detected in %r: Use your Passkey device", title)
@@ -2145,6 +2145,65 @@ def _fail_2fa_needs_operator():
     return False
 
 
+def _select_twofa_device(title, device):
+    log.info("2FA dialog shows device selector — selecting %r", device)
+    if not agent_jlist_select(title, device):
+        log.error('ALERT_2FA_FAILED mode=%s reason="JLIST_SELECT on 2FA device selector failed"',
+                  TRADING_MODE)
+        if _last_jlist_response.startswith("ERR jlist_item_"):
+            # Retrying cannot add a missing device or resolve an ambiguous name.
+            return _fail_2fa_needs_operator()
+        return False
+    if not agent_click_in_window(title, "OK"):
+        log.error('ALERT_2FA_FAILED mode=%s reason="CLICK_IN_WIN OK on 2FA device selector failed"',
+                  TRADING_MODE)
+        return False
+    return True
+
+
+def _wait_for_ib_key(title, device, api_port, deadline):
+    """Select a device once and wait for phone approval. Return None on timeout."""
+    selector_submitted = False
+    approval_dialog_seen = False
+    log.info("IB Key 2FA dialog detected: %s", title)
+    while time.monotonic() < deadline:
+        if is_api_port_open(api_port):
+            log.info("API port opened — IB Key approval succeeded")
+            return True
+        if title is not None:
+            dump = agent_window(title)
+            passkey_result = _handle_passkey_prompt(title, window_dump=dump)
+            if passkey_result is not None:
+                return passkey_result
+            if _twofa_selector_present(dump):
+                if not selector_submitted:
+                    if sum(line.startswith("=== window=") for line in dump.splitlines()) > 1:
+                        log.error("Multiple windows match %r; cannot select a 2FA device safely",
+                                  title)
+                        return _fail_2fa_needs_operator()
+                    if not _select_twofa_device(title, device):
+                        return False
+                    selector_submitted = True
+                    approval_dialog_seen = False
+            elif dump and not approval_dialog_seen:
+                log.info("Waiting for IB Key mobile approval — approve on your phone")
+                approval_dialog_seen = True
+        elif approval_dialog_seen or not selector_submitted:
+            log.info("2FA dialog dismissed — proceeding to the API port check")
+            return True
+
+        time.sleep(1.0)
+        windows = agent_windows()
+        if selector_submitted and any("re-login" in (t or "").lower() for _, t, _ in windows):
+            log.error('ALERT_2FA_FAILED mode=%s reason="Gateway requires a new login after 2FA device selection"',
+                      TRADING_MODE)
+            return _fail_2fa_needs_operator()
+        # Gateway can close the chooser before creating the approval dialog.
+        title = next((t for _, t, _ in windows if _TWO_FA_WINDOW_TITLE_SUBSTR in t), None)
+    log.warning("IB Key approval wait timed out")
+    return None
+
+
 def handle_2fa(app):
     """Handle Gateway's Second Factor Authentication dialog.
 
@@ -2156,17 +2215,9 @@ def handle_2fa(app):
        TOTP code and types it into the dialog's text field, then clicks
        OK. Fully automated, no human interaction.
 
-    2. **IB Key push mode** (TWOFACTOR_CODE NOT set, but the 2FA dialog
-       appears anyway): IBKR sends a push notification to the user's
-       phone via the IB Key mobile app. The controller detects the
-       dialog, logs "Waiting for IB Key mobile approval — approve on
-       your phone", and polls for the dialog to disappear (which means
-       the user approved) or the API port to open. No text entry, no
-       click — just waiting for the human to approve.
-
-       This is how ibctl handles push 2FA too: the Swing tree shows
-       the dialog, the user acts on their phone, the dialog closes
-       itself, and the automation proceeds.
+    2. **IB Key push mode** (TWOFACTOR_CODE unset): if Gateway shows a
+       device chooser, the controller selects TWOFA_DEVICE (default IB
+       Key). The user approves the login on their phone.
 
     3. **No 2FA at all** (neither TWOFACTOR_CODE set nor dialog appears):
        common for paper accounts and autorestart-token sessions. The
@@ -2184,10 +2235,6 @@ def handle_2fa(app):
     Early exit: if the API port opens before the 2FA dialog appears,
     Gateway authenticated without 2FA — skip the wait entirely.
     """
-    # Even without TOTP_SECRET, we still enter the polling loop so we
-    # can detect and wait for IB Key push approval. The only difference
-    # is: with TOTP_SECRET we type the code; without it we just wait
-    # for the dialog to disappear.
     global _twofa_needs_operator
     _twofa_needs_operator = False
 
@@ -2319,36 +2366,9 @@ def handle_2fa(app):
 
         if two_fa_window is not None:
             if ib_key_mode:
-                # IB Key push mode: the dialog appeared, IBKR sent a
-                # push notification to the user's phone. We don't type
-                # anything — just wait for the dialog to go away (which
-                # means the user approved) or for the API port to open.
-                log.info(f"IB Key 2FA dialog detected: {two_fa_window}")
-                log.info("Waiting for IB Key mobile approval — "
-                         "approve on your phone via the IB Key app")
-                while time.monotonic() < deadline:
-                    if is_api_port_open(api_port):
-                        log.info("API port opened — IB Key approval succeeded")
-                        return True
-                    ws = agent_windows()
-                    current_title = next(
-                        (t for _, t, _ in ws if TWOFA_WINDOW_SUBSTR in t), None)
-                    still_there = current_title is not None
-                    if still_there:
-                        passkey_result = _handle_passkey_prompt(current_title)
-                        if passkey_result is not None:
-                            return passkey_result
-                    if not still_there:
-                        log.info("2FA dialog dismissed — IB Key approval "
-                                 "detected, proceeding")
-                        return True
-                    now = time.monotonic()
-                    if now - last_log > 10:
-                        log.info(f"  IB Key wait t+{int(now - start)}s: "
-                                 "still waiting for approval...")
-                        last_log = now
-                    time.sleep(1.0)
-                log.warning("IB Key approval wait timed out")
+                result = _wait_for_ib_key(two_fa_window[1], twofa_device, api_port, deadline)
+                if result is not None:
+                    return result
                 # Fall through to the timeout-action dispatch below
                 break
             else:
@@ -2373,26 +2393,7 @@ def handle_2fa(app):
                 # component-tree dump instead (covers JLabel,
                 # JTextComponent incl. JTextArea, and AbstractButton).
                 if _twofa_selector_present(agent_window(TWOFA_WINDOW_SUBSTR)):
-                    log.info("2FA dialog shows device selector — selecting "
-                             f"{twofa_device!r} before TOTP entry")
-                    if not agent_jlist_select(TWOFA_WINDOW_SUBSTR, twofa_device):
-                        log.error("JLIST_SELECT on 2FA device selector failed")
-                        log.error(
-                            f"ALERT_2FA_FAILED mode={TRADING_MODE} "
-                            "reason=\"JLIST_SELECT on 2FA device selector failed\"")
-                        if _last_jlist_response.startswith("ERR jlist_item_"):
-                            # The list came back and TWOFA_DEVICE names
-                            # nothing in it (or two things): a restart
-                            # types the same value at the same list.
-                            return _fail_2fa_needs_operator()
-                        # No reply, or the window was gone — a restart
-                        # may clear it.
-                        return False
-                    if not agent_click_in_window(TWOFA_WINDOW_SUBSTR, "OK"):
-                        log.error("CLICK_IN_WIN OK on 2FA device selector failed")
-                        log.error(
-                            f"ALERT_2FA_FAILED mode={TRADING_MODE} "
-                            "reason=\"CLICK_IN_WIN OK on 2FA device selector failed\"")
+                    if not _select_twofa_device(TWOFA_WINDOW_SUBSTR, twofa_device):
                         return False
                     # After device selection Gateway re-issues the
                     # challenge with the chosen method: the code-entry
@@ -2559,7 +2560,8 @@ def handle_2fa(app):
         # of seconds, not hundreds of ms).
         time.sleep(1.0)
 
-    log.warning(f"No 2FA dialog appeared within {wait_seconds}s")
+    else:
+        log.warning(f"No 2FA dialog appeared within {wait_seconds}s")
 
     # If Gateway's login dialog is stuck in its internal "connecting to
     # server (trying for another N seconds)" retry loop, IBKR's auth
@@ -2612,11 +2614,14 @@ def handle_2fa(app):
                 windows = agent_windows()
                 for type_, title, modal in windows:
                     if TWOFA_WINDOW_SUBSTR in title:
+                        if ib_key_mode:
+                            result = _wait_for_ib_key(title, twofa_device, api_port, deadline)
+                            if result is not None:
+                                return result
+                            break
                         passkey_result = _handle_passkey_prompt(title)
                         if passkey_result is not None:
                             return passkey_result
-                        if not TOTP_SECRET:
-                            continue
                         code = generate_totp(TOTP_SECRET)
                         if agent_settext_in_window(TWOFA_WINDOW_SUBSTR, code):
                             time.sleep(0.5)
@@ -3739,7 +3744,7 @@ _CCP_STREAK_ALERT_PERSISTENT = 3
 _last_auth_success_ts = None
 
 
-def _detect_ccp_lockout(timeout=25):
+def _detect_ccp_lockout(timeout=25, *, stop_at_twofa=False):
     """Poll launcher.log for CCP auth timeout within `timeout` seconds
     of the Log In click. Returns True if CCP lockout is detected (auth
     was silently rejected), False if auth appears to have proceeded
@@ -3753,10 +3758,20 @@ def _detect_ccp_lockout(timeout=25):
     We check by reading the LAST few lines of launcher.log repeatedly
     for up to `timeout` seconds. If we see 'AuthTimeoutMonitor-CCP:
     Timeout!' without a preceding 'NS_AUTH_START', auth was rejected.
+
+    When the caller is about to handle 2FA, a visible second-factor
+    dialog is enough to leave this wait. Gateway's authentication
+    timer may still be running while the device chooser is open.
     """
     launcher_log = os.path.join(JTS_CONFIG_DIR, "launcher.log")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if stop_at_twofa and any(
+            _TWO_FA_WINDOW_TITLE_SUBSTR in title
+            for _, title, _ in agent_windows()
+        ):
+            log.info("Second-factor dialog is ready — ending the CCP lockout check")
+            return False
         try:
             with open(launcher_log, encoding="utf-8", errors="replace") as f:
                 # Read last 4KB — enough to catch the recent auth sequence
@@ -6510,7 +6525,7 @@ def main():
     # ReloginAfterSecondFactorAuthenticationTimeout pattern stays
     # entirely within one JVM (same rationale). See v0.4.0 CHANGELOG.
     ccp_retry = 0
-    while _detect_ccp_lockout(timeout=25):
+    while _detect_ccp_lockout(timeout=25, stop_at_twofa=True):
         _apply_ccp_backoff()
         ccp_retry += 1
         if ccp_retry > _INPLACE_RELOGIN_MAX_ATTEMPTS:
@@ -7177,7 +7192,7 @@ def _relaunch_and_login_in_place():
     # IBKR's CCP limiter armed (each new JVM = new auth handshake).
     # Stay in this JVM and re-click Log In instead. See v0.4.0 CHANGELOG.
     ccp_retry = 0
-    while _detect_ccp_lockout(timeout=25):
+    while _detect_ccp_lockout(timeout=25, stop_at_twofa=True):
         _apply_ccp_backoff()
         ccp_retry += 1
         if ccp_retry > _INPLACE_RELOGIN_MAX_ATTEMPTS:
@@ -7578,7 +7593,7 @@ def _redrive_login(app):
         return False
 
     # Check for CCP lockout before burning 120s+ on 2FA/API waits
-    if _detect_ccp_lockout(timeout=25):
+    if _detect_ccp_lockout(timeout=25, stop_at_twofa=True):
         _apply_ccp_backoff()
         log.info("Re-auth: CCP lockout detected — backing off. "
                  "Monitor loop will retry on next heartbeat cycle.")

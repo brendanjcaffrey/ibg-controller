@@ -150,9 +150,9 @@ real product.
   control and pass the secret as `TWOFACTOR_CODE_FILE` (a Docker
   secret), which keeps it out of your compose file and out of
   `docker inspect`.
-- **IB Key push** requires a human to tap approve on a phone. The
-  controller will wait for that (leave `TWOFACTOR_CODE` unset), which
-  is fine attended and a dead end for automation.
+- **IB Key push** requires approval on your phone. Leave `TWOFACTOR_CODE`
+  unset. If Gateway shows a device chooser, the controller selects
+  `TWOFA_DEVICE` (default `IB Key`) before waiting for approval.
 - **Attended fallback over VNC.** If automation can't finish 2FA —
   wrong method on the account, a stale secret, a push you missed —
   connect to the container's VNC (port `5900`, password from the
@@ -242,7 +242,7 @@ real product.
 | `TWOFACTOR_CODE` | The **base32 secret** from IBKR's Mobile Authenticator enrolment — not a generated six-digit code. Validated at startup; a wrong-shaped value exits with `ALERT_2FA_FAILED reason="TWOFACTOR_CODE is not a base32 secret"`. Leave unset for IB Key push. |
 | `TWS_PASSWORD_FILE`, `TWOFACTOR_CODE_FILE` | Docker-secrets variants: read the value from a file |
 | `TRADING_MODE` | `live`, `paper` (default), or `both`. In `both`, a mode that fails to log in relaunches its own Gateway up to three times without touching the other. If that fails, live takes priority: a dead live controller stops the container so its restart policy brings both back, while a dead paper controller leaves live running and waits for the next restart. Run two single-mode containers if the modes must stay fully independent. |
-| `TWOFA_DEVICE` | Multi-method accounts only: names the method `TWOFACTOR_CODE` satisfies (default `Mobile Authenticator app`). Matched against Gateway's device list without regard to case or spacing; if nothing matches, the log lists the entries it found. Ignored on single-method accounts. **Setting this rarely makes a two-method account work unattended** — on most accounts we've seen, IBKR kicks the session when the method is switched mid-login. See [2FA](#2fa). |
+| `TWOFA_DEVICE` | Device to select when Gateway shows a chooser. Defaults to `IB Key` without a TOTP secret and `Mobile Authenticator app` with one. Matches the listed devices without regard to case or spacing. IB Key requires phone approval. See [2FA](#2fa) for accounts where IBKR rejects switching the preselected device. |
 | `PASSKEY_AUTHENTICATE` | `yes` makes the controller press **Authenticate** on Gateway's passkey prompt; an authenticator running alongside the container completes the WebAuthn ceremony. Unset, a passkey prompt fails loudly. Needs an amd64 base; see [2FA](#2fa). |
 
 ### Connection

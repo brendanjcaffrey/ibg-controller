@@ -828,6 +828,17 @@ class TestCcpLockoutStreak(unittest.TestCase):
         self.assertTrue(self._run_detect_with_ccp_timeout())
         self.assertEqual(gc._ccp_lockout_streak, 3)
 
+    def test_second_factor_chooser_ends_the_prelogin_wait(self):
+        from io import StringIO
+
+        dialog = [("JDialog", "Second Factor Authentication", True)]
+        with patch.object(gc, "agent_windows", side_effect=[[], dialog]), \
+             patch("builtins.open", return_value=StringIO("Authenticating\nNS_AUTH_START\n")), \
+             patch.object(gc.time, "sleep") as sleep:
+            self.assertFalse(gc._detect_ccp_lockout(timeout=25, stop_at_twofa=True))
+        sleep.assert_called_once_with(1)
+        self.assertEqual(gc._ccp_lockout_streak, 0)
+
     def test_first_lockout_no_concurrent_session_warning(self):
         with self.assertLogs("controller", level="WARNING") as ctx:
             self._run_detect_with_ccp_timeout()
@@ -4393,17 +4404,16 @@ class TestHandle2faWithPasskeyHandler(unittest.TestCase):
     """Drives the real handle_2fa with a mock agent. The point is not the
     passkey feature in isolation but that adding it leaves every existing
     2FA flow untouched: TOTP still types a code and never presses
-    Authenticate; the IB Key push loop still leaves the dialog alone.
-    Four cases, all run on PR #29's commit before it was merged."""
+    Authenticate; IB Key selects its device when the chooser appears."""
 
     def _drive(self, dump, *, totp, gate, port=None, windows=None):
-        calls = {"typed": [], "clicked": [], "consulted": 0}
+        calls = {"typed": [], "selected": [], "clicked": [], "consulted": 0}
         port_seq = iter(port or [False] * 200)
         win_seq = iter(windows or [[("dialog", "Second Factor Authentication", True)]] * 200)
 
         def window_dump(title=""):
             calls["consulted"] += 1
-            return dump
+            return dump if isinstance(dump, str) else next(dump)
 
         with patch.object(gc, "TOTP_SECRET", totp), \
              patch.object(gc, "_PASSKEY_AUTHENTICATE", gate), \
@@ -4412,6 +4422,8 @@ class TestHandle2faWithPasskeyHandler(unittest.TestCase):
              patch.object(gc, "agent_list", return_value=(set(), {"Authenticate >"})), \
              patch.object(gc, "agent_labels", return_value=[
                  ("Second Factor Authentication", "Enter Mobile Authenticator code")]), \
+             patch.object(gc, "agent_jlist_select",
+                          side_effect=lambda _w, d: calls["selected"].append(d) or True), \
              patch.object(gc, "agent_settext_in_window",
                           side_effect=lambda _w, t: calls["typed"].append(t) or True), \
              patch.object(gc, "agent_click_in_window",
@@ -4478,8 +4490,23 @@ class TestHandle2faWithPasskeyHandler(unittest.TestCase):
                                 windows=[[dialog[0]], [dialog[0]]] + [[]] * 100)
         self.assertTrue(result)
         self.assertEqual(c["typed"], [])
-        self.assertEqual(c["auth_clicks"], [])
+        self.assertEqual(c["clicked"], [])
+        self.assertEqual(c["selected"], [])
         self.assertGreaterEqual(c["consulted"], 1, "handler runs in the IB Key loop too")
+
+    def test_ib_key_submits_the_chooser_once_and_waits_for_phone_approval(self):
+        dialog = [("JDialog", "Second Factor Authentication", True)]
+        selector = TestTwofaSelectorPresent.SELECTOR_DUMP
+        push_prompt = 'JLabel text="Approve the request on your phone"'
+        with patch.dict(os.environ, {"TWOFA_DEVICE": "ib key"}):
+            result, calls = self._drive(
+                iter([selector, selector, selector, push_prompt]),
+                totp="", gate=False, windows=[dialog, dialog, [], dialog, []])
+        self.assertTrue(result)
+        self.assertEqual(calls["selected"], ["ib key"])
+        self.assertEqual(calls["clicked"], ["OK"])
+        self.assertEqual(calls["typed"], [])
+        self.assertIn("Waiting for IB Key mobile approval", calls["log"])
 
 
 class TestPasskeyGateEnvParsing(unittest.TestCase):
