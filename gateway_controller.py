@@ -2766,21 +2766,21 @@ SAFE_DISMISS_BUTTONS = _resolve_safe_dismiss_buttons()
 
 
 def _dismiss_late_disclaimer():
-    """Paper mode: click a disclaimer that appeared after the post-login check.
+    """Paper mode: click a visible disclaimer during startup or monitoring.
 
     Issue #81: on a cold start the paper-trading disclaimer can appear after
     dismiss_post_login_disclaimers has looked and found nothing. The API port
     is already open, so the controller reports READY, but Gateway refuses
     every API client with Error 10141 ("Paper trading disclaimer must first
-    be accepted") until someone accepts it. The monitor loop calls this on
-    every pass, so a late disclaimer is clicked within seconds.
+    be accepted") until someone accepts it. Check at readiness and on each
+    monitor pass for dialogs that arrived after the post-login sweep.
 
     Same allowlist as the post-login check, one click per call. Live mode is
     left alone: Error 10141 is the paper disclaimer, and a dialog that appears
     mid-session in a live account stays up for the operator to read.
     LIST also reports buttons that sit hidden inside a showing window, so
     the click goes through CLICK_IN_WIN, which only clicks a button that is
-    showing and enabled: this runs every few seconds for the whole session.
+    showing and enabled: this runs repeatedly for the whole session.
     A listed label with no such button is passed over for the next one.
     A dialog closes when its button is clicked; a matching button that keeps
     coming back is something else, so after _LATE_DISCLAIMER_MAX_CLICKS
@@ -2814,16 +2814,21 @@ def _dismiss_late_disclaimer():
         return None
     _late_disclaimer_capped = False
     for btn in present:
+        if any(label == btn and now - t < _LATE_DISCLAIMER_RETRY_SECONDS
+               for t, label in _late_disclaimer_clicks):
+            continue
         if agent_click_in_window("", btn, quiet=True):
             _late_disclaimer_clicks.append((now, btn))
-            log.warning(f"Monitor: clicked {btn!r} on a disclaimer that "
-                        "appeared after the post-login check")
+            log.warning("Paper: clicked %r on a disclaimer", btn)
             return btn
     return None
 
 
 _LATE_DISCLAIMER_MAX_CLICKS = 3
+_LATE_DISCLAIMER_RETRY_SECONDS = 1.5
 _LATE_DISCLAIMER_WINDOW_SECONDS = 600
+_PAPER_DISCLAIMER_READY_GRACE_SECONDS = 5
+_PAPER_DISCLAIMER_POLL_SECONDS = 0.5
 _late_disclaimer_clicks = []     # (monotonic time, label) of recent clicks
 _late_disclaimer_capped = False
 
@@ -3766,6 +3771,11 @@ def _detect_ccp_lockout(timeout=25, *, stop_at_twofa=False):
     launcher_log = os.path.join(JTS_CONFIG_DIR, "launcher.log")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if stop_at_twofa and TRADING_MODE == "paper":
+            _dismiss_late_disclaimer()
+            if is_api_port_open():
+                log.info("Paper API port is open — ending the CCP lockout check")
+                return False
         if stop_at_twofa and any(
             _TWO_FA_WINDOW_TITLE_SUBSTR in title
             for _, title, _ in agent_windows()
@@ -4506,6 +4516,7 @@ def _wait_for_adopted_api_port(api_port):
             return True
         if time.monotonic() >= deadline:
             return False
+        _dismiss_late_disclaimer()
         time.sleep(1)
     return False
 
@@ -5478,6 +5489,7 @@ def wait_for_api_port(timeout=180, answer_existing_session=True):
     existing_session_handled = False
     while time.monotonic() - start < timeout:
         if is_api_port_open(api_port):
+            _dismiss_late_disclaimer()
             elapsed = int(time.monotonic() - start)
             log.info(f"API port {api_port} accepting connections after {elapsed}s")
             return True
@@ -6171,7 +6183,14 @@ def _recover_mode_in_place(reason, attempts=None):
 
 
 def signal_ready():
-    """Touch the readiness file so run.sh can start socat."""
+    """Mark this mode ready for the container's API forwarder."""
+    if TRADING_MODE == "paper":
+        # The paper listener can open before the disclaimer renders.
+        # Keep scanning briefly before a cold start exposes the port.
+        deadline = time.monotonic() + _PAPER_DISCLAIMER_READY_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            _dismiss_late_disclaimer()
+            time.sleep(_PAPER_DISCLAIMER_POLL_SECONDS)
     with open(READY_FILE, "w") as f:
         f.write(str(int(time.time())))
     log.info(f"Readiness signal: {READY_FILE}")
@@ -7549,7 +7568,7 @@ def monitor_loop(app):
                         wedged_failures = 0
 
         _dismiss_late_disclaimer()
-        _sleep_watching_incoming(5)
+        _sleep_watching_incoming(1 if TRADING_MODE == "paper" else 5)
 
 
 def attempt_reauth(app):

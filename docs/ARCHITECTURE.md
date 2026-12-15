@@ -262,12 +262,12 @@ Why each was added:
    initial `handle_post_login_dialogs` poll missed it.
 7. **Disclaimers**: `dismiss_post_login_disclaimers()` — click any
    "I understand and accept" style buttons. Conservative: never clicks
-   bare "OK". In paper mode the monitor loop looks for the same buttons
-   on every pass (`_dismiss_late_disclaimer()`, v0.16.4, issue #81),
-   because the paper disclaimer can appear after this step with the API
-   port already open, and Gateway refuses API clients (Error 10141) until
-   it's accepted. That check clicks only a button that is showing and
-   enabled, at most 3 times in 10 minutes.
+   bare "OK". The paper controller checks during login and recovery,
+   polls every half second for five seconds before signaling readiness,
+   and checks on each one-second monitor pass. The paper disclaimer
+   can appear with the API port already open, and Gateway refuses API
+   clients with error 10141 until it is accepted. The repeated check
+   clicks only a showing, enabled button, at most three times in ten minutes.
 8. **Wait for API port**: `wait_for_api_port()` — poll TCP port 4001
    (live) / 4002 (paper) until it accepts a connection. **This is the
    definitive readiness signal.**

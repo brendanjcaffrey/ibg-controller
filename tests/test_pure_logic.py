@@ -832,12 +832,22 @@ class TestCcpLockoutStreak(unittest.TestCase):
         from io import StringIO
 
         dialog = [("JDialog", "Second Factor Authentication", True)]
-        with patch.object(gc, "agent_windows", side_effect=[[], dialog]), \
+        with patch.object(gc, "TRADING_MODE", "live"), \
+             patch.object(gc, "agent_windows", side_effect=[[], dialog]), \
              patch("builtins.open", return_value=StringIO("Authenticating\nNS_AUTH_START\n")), \
              patch.object(gc.time, "sleep") as sleep:
             self.assertFalse(gc._detect_ccp_lockout(timeout=25, stop_at_twofa=True))
         sleep.assert_called_once_with(1)
         self.assertEqual(gc._ccp_lockout_streak, 0)
+
+    def test_paper_open_port_leaves_lockout_check_after_a_disclaimer_sweep(self):
+        with patch.object(gc, "TRADING_MODE", "paper"), \
+             patch.object(gc, "_dismiss_late_disclaimer") as dismiss, \
+             patch.object(gc, "is_api_port_open", return_value=True), \
+             patch.object(gc.time, "sleep") as sleep:
+            self.assertFalse(gc._detect_ccp_lockout(timeout=25, stop_at_twofa=True))
+        dismiss.assert_called_once()
+        sleep.assert_not_called()
 
     def test_first_lockout_no_concurrent_session_warning(self):
         with self.assertLogs("controller", level="WARNING") as ctx:
@@ -1315,7 +1325,7 @@ class TestDismissLateDisclaimer(unittest.TestCase):
         self.assertEqual(result, "I understand and accept")
         # Any showing window; the agent skips hidden or disabled buttons.
         click.assert_called_once_with("", "I understand and accept", quiet=True)
-        self.assertTrue(any("WARNING" in l and "after the post-login check" in l
+        self.assertTrue(any("WARNING" in l and "on a disclaimer" in l
                             for l in out))
 
     def test_allowlist_order_decides_and_one_click_per_pass(self):
@@ -1387,7 +1397,8 @@ class TestDismissLateDisclaimer(unittest.TestCase):
 
     def test_the_warning_names_the_button_that_was_clicked(self):
         # Not the first listed label, which here is one that isn't showing.
-        with patch.object(gc, "TRADING_MODE", "paper"), \
+        with patch.object(gc.time, "monotonic", side_effect=[1, 3, 5, 7]), \
+             patch.object(gc, "TRADING_MODE", "paper"), \
              patch.object(gc, "SAFE_DISMISS_BUTTONS", ("I Accept", "Acknowledge")), \
              patch.object(gc, "_late_disclaimer_clicks", self.clicks), \
              patch.object(gc, "_late_disclaimer_capped", False), \
@@ -1402,11 +1413,47 @@ class TestDismissLateDisclaimer(unittest.TestCase):
         self.assertEqual(len(left), 1)
         self.assertIn("'Acknowledge' is still showing after 3 clicks in 10 min", left[0])
 
+    def test_fast_sweeps_leave_time_for_a_queued_click_to_close_the_dialog(self):
+        with patch.object(gc.time, "monotonic", side_effect=[1, 1.5, 3]):
+            results = [self._call(buttons={"I understand and accept"})[0]
+                       for _ in range(3)]
+        self.assertEqual(results, ["I understand and accept", None, "I understand and accept"])
+
     def test_failed_click_is_not_reported_as_dismissed(self):
         result, _, _, out = self._call(buttons={"I understand and accept"},
                                        click_ok=False)
         self.assertIsNone(result)
         self.assertFalse(any("WARNING" in l for l in out))
+
+
+class TestPaperReadinessDisclaimer(unittest.TestCase):
+    def test_late_paper_disclaimer_is_clicked_before_the_forwarder_starts(self):
+        from unittest.mock import mock_open
+
+        now = 0.0
+        ready_file = mock_open()
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def buttons():
+            if 2 <= now < 2.5:
+                return set(), {"I understand and accept"}
+            return set(), set()
+
+        with patch.object(gc.time, "monotonic", side_effect=lambda: now), \
+             patch.object(gc.time, "sleep", side_effect=sleep), \
+             patch.object(gc, "TRADING_MODE", "paper"), \
+             patch.object(gc, "_late_disclaimer_clicks", []), \
+             patch.object(gc, "agent_list", side_effect=buttons), \
+             patch.object(gc, "agent_click_in_window", return_value=True) as click, \
+             patch("builtins.open", ready_file):
+            click.side_effect = lambda *_args, **_kwargs: not ready_file.called
+            gc.signal_ready()
+        click.assert_called_once_with("", "I understand and accept", quiet=True)
+        ready_file.assert_called_once()
+        self.assertEqual(now, 5)
 
 
 class TestShutdownAlert(unittest.TestCase):

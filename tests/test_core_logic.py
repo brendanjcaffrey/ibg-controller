@@ -895,7 +895,8 @@ class TestLateDisclaimerEndToEnd(unittest.TestCase):
         clicks = self.sock + ".clicks"
         deadline = time.monotonic() + seconds
 
-        def pause(_seconds):
+        def pause(interval):
+            self.assertEqual(interval, 1 if mode == "paper" else 5)
             if os.path.exists(clicks) or time.monotonic() > deadline:
                 raise _StopMonitor()
             time.sleep(0.5)
